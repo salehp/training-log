@@ -3,11 +3,18 @@ import { dbGet, dbSet, lsGet, lsSet, requestPersistence } from "./db.js";
 import { checkPR, e1rmSeries, liftVerdict, standardFor, milestonesFor,
   fatigueCheck, stallCount, latestOf } from "./insights.js";
 
-const APP_VERSION = "6.1.0";
+const APP_VERSION = "6.2.0";
 const BIG4 = ["back_squat", "bench", "deadlift", "ohp"];
 const FATIGUE_SET = ["back_squat", "bench", "bb_row", "deadlift", "ohp", "pullup", "push_press", "front_squat"];
 const LIFT_NAMES = { back_squat: "Squat", bench: "Bench", deadlift: "Deadlift", ohp: "Press",
   bb_row: "Row", pullup: "Pull-ups", push_press: "Push press", front_squat: "Front squat" };
+
+/* the lifts that need a rack to unrack — a Smith machine covers all of
+   them; floor lifts (deadlift, rows, RDLs) stay free-weight */
+const SMITH_SWAPS = { back_squat: "Smith Squat", bench: "Smith Bench", ohp: "Smith OHP",
+  front_squat: "Smith Front Squat", push_press: "DB Push Press" };
+
+const THEMES = { rubber: "#141613", iron: "#0F1216", paper: "#EFEDE4" };
 
 /* one line of coaching on the Today screen — highest-priority signal wins */
 function coachLine(sessions, week) {
@@ -266,8 +273,8 @@ function suggest(ex, sessions, week) {
     reason: `Get ${Math.max(repLow, lr + 1)} on every set to earn more weight` };
 }
 
-function plates(total) {
-  let side = (+total - BAR) / 2;
+function plates(total, bar = BAR) {
+  let side = (+total - bar) / 2;
   if (!isFinite(side) || side < 0) return null;
   if (side === 0) return "empty bar";
   const out = [];
@@ -288,7 +295,7 @@ const fmtT = (s) => `${Math.floor(s / 60)}:${String(Math.max(0, s) % 60).padStar
 
 const KEY = "trainlog-v6";
 const AKEY = "trainlog-v6:active";
-const EMPTY = { sessions: [], startDate: null, swaps: {}, waist: [], weight: [] };
+const EMPTY = { sessions: [], startDate: null, swaps: {}, waist: [], weight: [], theme: "rubber", barWeight: 20 };
 
 function summarize(ex, entry) {
   const d = entry.sets.filter((s) => s.done);
@@ -385,6 +392,14 @@ export default function TrainingLog() {
 
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(null), 2400); return () => clearTimeout(t); }, [toast]);
 
+  const theme = (state && state.theme) || "rubber";
+  useEffect(() => {
+    const c = THEMES[theme] || THEMES.rubber;
+    document.querySelector('meta[name="theme-color"]')?.setAttribute("content", c);
+    document.documentElement.style.background = c;
+    document.body.style.background = c;
+  }, [theme]);
+
   const persist = useCallback(async (next) => {
     setState(next);
     const okDb = await dbSet(KEY, next);
@@ -434,15 +449,16 @@ export default function TrainingLog() {
 
   if (active)
     return (
-      <div className={"app acc-" + ACCENT[active.day]}><Style />
+      <div className={"app acc-" + ACCENT[active.day] + " t-" + theme}><Style />
         <Session active={active} setActive={setActive} sessions={sessions} onFinish={finish}
+          barWeight={state.barWeight || 20}
           swaps={state.swaps} onSwap={(id, n) => persist({ ...state, swaps: { ...state.swaps, [id]: n } })} />
         {toast && <div className="toast">{toast}</div>}
       </div>
     );
 
   return (
-    <div className={"app acc-" + ACCENT[nextDay]}><Style />
+    <div className={"app acc-" + ACCENT[nextDay] + " t-" + theme}><Style />
       <div className="scroll">
         {screen === "today" && <Today sessions={sessions} week={week} nextDay={nextDay}
           onStart={start} swaps={state.swaps} go={setScreen} today={today}
@@ -450,6 +466,12 @@ export default function TrainingLog() {
           showInstall={!standalone && !hideInstall}
           onHideInstall={() => { lsSet("tl-hide-install", true); setHideInstall(true); }} />}
         {screen === "progress" && <Progress state={state} week={week}
+          onTheme={(t) => persist({ ...state, theme: t })}
+          onBarWeight={(v) => persist({ ...state, barWeight: +v })}
+          onSmith={async () => {
+            await persist({ ...state, swaps: { ...state.swaps, ...SMITH_SWAPS } });
+            setToast("Rack lifts swapped to Smith-friendly versions");
+          }}
           onDelete={(id) => persist({ ...state, sessions: sessions.filter((s) => s.id !== id) })}
           onWaist={(v) => persist({ ...state, waist: [...state.waist, { d: today, v: +v }] })}
           onWeight={(v) => persist({ ...state, weight: [...(state.weight || []), { d: today, v: +v }] })}
@@ -457,7 +479,8 @@ export default function TrainingLog() {
           onImport={async (parsed) => {
             await persist({ ...EMPTY, sessions: parsed.sessions,
               startDate: parsed.startDate ?? null, swaps: parsed.swaps ?? {},
-              waist: parsed.waist ?? [], weight: parsed.weight ?? [] });
+              waist: parsed.waist ?? [], weight: parsed.weight ?? [],
+              theme: parsed.theme ?? "rubber", barWeight: parsed.barWeight ?? 20 });
             setToast(`Imported ${parsed.sessions.length} session${parsed.sessions.length === 1 ? "" : "s"}`);
           }}
           onBadImport={() => setToast("That file doesn't look like a backup")}
@@ -630,7 +653,7 @@ function advanceIntervals(a, now) {
   return { ...a, itimer: it, exercises };
 }
 
-function Session({ active, setActive, sessions, onFinish, swaps, onSwap }) {
+function Session({ active, setActive, sessions, onFinish, swaps, onSwap, barWeight }) {
   const day = DAYS[active.day];
   const [drafts, setDrafts] = useState({});
   const [open, setOpen] = useState(null);       // {j, k, editDone?} — expanded set editor
@@ -842,7 +865,7 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap }) {
             const it = active.itimer && active.itimer.exIdx === j ? active.itimer : null;
             const itLeft = it ? Math.max(0, Math.ceil((it.endsAt - now) / 1000)) : 0;
             const rounds = exDef.rounds ?? entry.sets.length;
-            const pl = exDef.kind === "bar" ? plates(d.load) : null;
+            const pl = exDef.kind === "bar" ? plates(d.load, barWeight) : null;
             const wStep = exDef.kind === "bar" || exDef.kind === "bwload" ? 2.5 : exDef.inc || 2.5;
             const rStep = exDef.kind === "time" ? 30 : exDef.repStep || 1;
             const unitLabel = exDef.kind === "time" ? "" : exDef.unitLabel || "reps";
@@ -1075,7 +1098,7 @@ function Spark({ series }) {
   );
 }
 
-function Progress({ state, week, onDelete, onWaist, onWeight, onExport, onImport, onBadImport, onReset }) {
+function Progress({ state, week, onDelete, onWaist, onWeight, onExport, onImport, onBadImport, onReset, onTheme, onBarWeight, onSmith }) {
   const { sessions, startDate, waist } = state;
   const weight = state.weight || [];
   const [wv, setWv] = useState("");
@@ -1083,6 +1106,7 @@ function Progress({ state, week, onDelete, onWaist, onWeight, onExport, onImport
   const [confirm, setConfirm] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [pendingImport, setPendingImport] = useState(null);
+  const [barv, setBarv] = useState("");
 
   const byWeek = {};
   sessions.forEach((s) => {
@@ -1267,6 +1291,33 @@ function Progress({ state, week, onDelete, onWaist, onWeight, onExport, onImport
         </div>
       )}
 
+      <h3 className="h3">Appearance</h3>
+      <div className="themerow">
+        {[["rubber", "Rubber"], ["iron", "Iron"], ["paper", "Paper"]].map(([k, label]) => (
+          <button key={k} className={"themechip c-" + k + ((state.theme || "rubber") === k ? " on" : "")}
+            onClick={() => onTheme(k)}>
+            <i /><span>{label}</span>
+          </button>
+        ))}
+      </div>
+
+      <h3 className="h3">Equipment</h3>
+      <div className="waist">
+        <p>Bar weight for the plate math — a Smith machine bar usually weighs <b>7-16kg</b> after
+          counterbalancing (check its label, or weigh it once with a luggage scale).
+          Currently <b>{state.barWeight || 20}kg</b>.</p>
+        <div className="waistin">
+          <input type="text" inputMode="decimal" value={barv} placeholder="bar kg"
+            onChange={(e) => setBarv(e.target.value.replace(/[^0-9.]/g, ""))} />
+          <button onClick={() => { if (barv) { onBarWeight(barv); setBarv(""); } }}>Set</button>
+        </div>
+        <button className="ghost" style={{ marginTop: 14 }} onClick={onSmith}>
+          Training on a Smith machine? Swap the rack lifts</button>
+        <p className="datanote" style={{ marginTop: 10 }}>Sets squat, bench, press and front squat to their
+          Smith versions and push press to dumbbells. Deadlifts and rows start from the floor, so they
+          stay as they are. Undo any single one from the swap menu inside a session.</p>
+      </div>
+
       {!confirm ? (
         <button className="danger" onClick={() => setConfirm(true)}>Clear everything</button>
       ) : (
@@ -1306,6 +1357,8 @@ function Method({ onBack }) {
       "Each big lift gets an estimated 1RM from your best set of ten reps or fewer (weight × (1 + reps÷30)), plotted over time. Verdicts compare that trendline to realistic paces: novices add weight near-weekly; past six months, +2.5kg a month on a press is genuinely good. Gains slowing inside year one isn't the program failing — it's the curve everyone rides."],
     ["Deloads are insurance, not magic",
       "A 2024 trial found a mid-block deload cost nothing in muscle versus training straight through. But fatigue debt is real, and it shows up as several lifts slipping in the same week. So the deload stays scheduled every 8th week, the app tells you when the data says to pull it forward, and one flat session is never treated as a crisis."],
+    ["Training on a Smith machine",
+      "Completely workable. The fixed path removes the balance demand, so Smith numbers run a touch higher than free-bar equivalents and the strength standards become approximate — but progression, rep ranges and stall logic are identical. Deadlifts, rows and RDLs start from the floor and never needed a rack. Set your actual bar weight under Equipment so the plate math stays honest, and be consistent about logging total weight (bar + plates)."],
     ["Milestones and standards",
       "Plate milestones (60, 100, 140kg…) are absolute and every gym understands them. Strength standards (Novice → Elite) compare your estimated 1RM to bodyweight ratios drawn from ~25 million logged lifts. They describe where you are, not who you are — trends matter more than labels."],
   ];
@@ -1322,7 +1375,7 @@ function Method({ onBack }) {
 
 function Style() {
   return (<style>{`
-.app{--bg:#141613;--card:#1C1F1A;--card2:#252923;--line:#32372F;--text:#F2F0E8;--muted:#9AA394;
+.app{--bg:#141613;--card:#1C1F1A;--card2:#252923;--line:#32372F;--text:#F2F0E8;--muted:#9AA394;--dim:#6A7363;
   --red:#D64949;--blue:#4676BF;--yellow:#E2B23F;--green:#4FA870;--chalk:#F2F0E8;--inkOnChalk:#141613;
   --mono:ui-monospace,SFMono-Regular,'SF Mono',Menlo,monospace;
   --sans:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
@@ -1333,6 +1386,10 @@ function Style() {
 .app.acc-b{--acc:var(--blue);--accText:#fff}
 .app.acc-c{--acc:var(--yellow);--accText:#181203}
 .app.acc-v{--acc:var(--green);--accText:#0D1810}
+.app.t-iron{--bg:#0F1216;--card:#161B22;--card2:#1E242E;--line:#2A323E;--text:#EDF0F4;--muted:#94A0AF;--dim:#6E7A8A;
+  --chalk:#EDF0F4;--inkOnChalk:#0F1216}
+.app.t-paper{--bg:#EFEDE4;--card:#F9F8F2;--card2:#E6E3D6;--line:#D5D1C1;--text:#20231C;--muted:#666E5D;--dim:#8D927F;
+  --chalk:#23261E;--inkOnChalk:#F5F4EC;--red:#B93C3C;--blue:#315F9C;--yellow:#95700A;--green:#357C50}
 .app *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 .p-a{--p:var(--red)}.p-b{--p:var(--blue)}.p-c{--p:var(--yellow)}.p-v{--p:var(--green)}
 .boot{padding:48px 20px;color:var(--muted)}
@@ -1347,7 +1404,8 @@ function Style() {
 .flag{margin-top:16px;padding:11px 13px;border-radius:9px;font-size:13px;background:rgba(226,178,63,.1);
   color:var(--yellow);border:1px solid rgba(226,178,63,.3)}
 
-.startcard{margin-top:14px;background:var(--card);border:1px solid var(--line);border-left:5px solid var(--acc);
+.startcard{margin-top:14px;border:1px solid var(--line);border-left:5px solid var(--acc);
+  background:linear-gradient(135deg,color-mix(in srgb,var(--acc) 10%,var(--card)),var(--card) 60%);
   border-radius:14px;padding:20px}
 .big{width:100%;margin-top:20px;background:var(--chalk);color:var(--inkOnChalk);border:none;border-radius:13px;
   padding:19px;font-family:var(--sans);font-size:18px;font-weight:750;letter-spacing:-.01em;cursor:pointer;
@@ -1416,10 +1474,10 @@ function Style() {
   color:var(--muted);font-family:var(--mono);font-size:12px;cursor:pointer;font-style:italic}
 .setrows{margin-top:14px;display:flex;flex-direction:column;gap:6px}
 .shdr{display:grid;grid-template-columns:24px 1fr 1.2fr 40px;gap:8px;font-family:var(--mono);font-size:9px;
-  letter-spacing:.1em;text-transform:uppercase;color:#565E51;padding:0 2px 2px}
+  letter-spacing:.1em;text-transform:uppercase;color:var(--dim);padding:0 2px 2px}
 .srow{display:grid;grid-template-columns:24px 1fr 1.2fr 40px;gap:8px;align-items:center}
 .snum{font-family:var(--mono);font-size:11px;color:var(--muted);text-align:center}
-.sprev{background:none;border:none;color:#6B7565;font-family:var(--mono);font-size:11.5px;text-align:left;
+.sprev{background:none;border:none;color:var(--dim);font-family:var(--mono);font-size:11.5px;text-align:left;
   padding:10px 2px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .sprev:disabled{cursor:default}
 .sval{background:var(--card2);border:1px solid var(--line);border-radius:9px;color:var(--muted);
@@ -1503,7 +1561,7 @@ function Style() {
 .detail div:last-child{border-bottom:none}
 .detail b{flex:0 0 46px;font-family:var(--mono);font-size:9.5px;letter-spacing:.1em;text-transform:uppercase;
   color:var(--acc);padding-top:2px;font-weight:500}
-.skip{margin-top:22px;background:none;border:none;color:#626B5C;font-size:12px;cursor:pointer;font-family:var(--sans)}
+.skip{margin-top:22px;background:none;border:none;color:var(--dim);font-size:12px;cursor:pointer;font-family:var(--sans)}
 
 .veil{position:absolute;inset:0;background:rgba(10,12,9,.72);display:flex;align-items:center;
   justify-content:center;padding:24px;z-index:5}
@@ -1541,10 +1599,10 @@ function Style() {
 .grid{display:flex;flex-direction:column;gap:5px}
 .qrow{display:grid;grid-template-columns:repeat(13,1fr);gap:5px}
 .cell{aspect-ratio:1;border-radius:3px;background:var(--card);border:1px solid var(--line)}
-.cell.f1{background:rgba(242,240,232,.22);border-color:transparent}
-.cell.f2{background:rgba(242,240,232,.5);border-color:transparent}
+.cell.f1{background:color-mix(in srgb,var(--chalk) 25%,transparent);border-color:transparent}
+.cell.f2{background:color-mix(in srgb,var(--chalk) 55%,transparent);border-color:transparent}
 .cell.f3{background:var(--chalk);border-color:var(--chalk)}
-.cell.dl{border-style:dashed;border-color:#5A6055}
+.cell.dl{border-style:dashed;border-color:var(--dim)}
 .cell.now{box-shadow:0 0 0 2px var(--bg),0 0 0 3px var(--chalk)}
 
 .coachcard{margin-top:14px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
@@ -1577,7 +1635,17 @@ function Style() {
 .msbar i{display:block;height:100%;background:var(--chalk)}
 .msrow.done .msmain b{color:var(--muted);font-weight:500}
 
-.version{margin:26px 0 0;text-align:center;font-family:var(--mono);font-size:10px;color:#565E51;letter-spacing:.08em}
+.themerow{display:flex;gap:8px}
+.themechip{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;padding:13px 6px;
+  border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--text);font-size:12.5px;
+  cursor:pointer;font-family:var(--sans)}
+.themechip.on{border-color:var(--text)}
+.themechip i{width:14px;height:14px;border-radius:50%;border:1px solid rgba(128,128,128,.45);display:block}
+.themechip.c-rubber i{background:#141613}
+.themechip.c-iron i{background:#151B24}
+.themechip.c-paper i{background:#EFEDE4}
+
+.version{margin:26px 0 0;text-align:center;font-family:var(--mono);font-size:10px;color:var(--dim);letter-spacing:.08em}
 
 .waist{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
 .waist p{margin:0 0 14px;font-size:13px;color:var(--muted);line-height:1.55}
@@ -1585,7 +1653,7 @@ function Style() {
 .waistin{display:flex;gap:8px}
 .waistin input{flex:0 0 110px;background:var(--card2);border:1px solid var(--line);border-radius:10px;
   color:var(--text);font-family:var(--mono);font-size:16px;padding:12px;outline:none;-webkit-appearance:none}
-.waistin input::placeholder{color:#565E51}
+.waistin input::placeholder{color:var(--dim)}
 .waistin input:focus{border-color:var(--chalk)}
 .waistin button{background:none;border:1px solid var(--line);color:var(--text);border-radius:10px;
   padding:0 20px;font-size:13px;cursor:pointer;font-family:var(--sans)}
@@ -1601,7 +1669,7 @@ function Style() {
 .hmid{flex:1;display:flex;flex-direction:column;gap:3px}
 .hmid b{font-size:13px;font-weight:600}
 .hmid em{font-style:normal;font-family:var(--mono);font-size:10.5px;color:var(--muted)}
-.hrow>button{background:none;border:none;color:#565E51;font-size:14px;cursor:pointer;padding:6px}
+.hrow>button{background:none;border:none;color:var(--dim);font-size:14px;cursor:pointer;padding:6px}
 .empty{font-size:13px;color:var(--muted)}
 .danger{margin-top:34px;background:none;border:1px solid var(--line);color:var(--muted);border-radius:10px;
   padding:13px;width:100%;font-size:12.5px;cursor:pointer;font-family:var(--sans)}
