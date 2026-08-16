@@ -1,12 +1,20 @@
 /* App-shell service worker: navigations go network-first (so updates
    land), hashed assets are cache-first (so the gym's dead spots don't
-   matter once the app has loaded once). */
+   matter once the app has loaded once).
 
-const VERSION = "tl-v1";
+   VERSION is stamped by deploy.sh on every deploy; a new version
+   installs in the background and waits until the app tells it to take
+   over (the in-app "update ready" banner), so a mid-workout refresh
+   never gets forced. */
+
+const VERSION = "tl-__BUILD__";
 
 self.addEventListener("install", (e) => {
-  self.skipWaiting();
   e.waitUntil(caches.open(VERSION).then((c) => c.addAll(["./"])));
+});
+
+self.addEventListener("message", (e) => {
+  if (e.data === "SKIP_WAITING") self.skipWaiting();
 });
 
 self.addEventListener("activate", (e) => {

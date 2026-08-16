@@ -1,5 +1,39 @@
 import { useState, useEffect, useCallback } from "react";
 import { dbGet, dbSet, lsGet, lsSet, requestPersistence } from "./db.js";
+import { checkPR, e1rmSeries, liftVerdict, standardFor, milestonesFor,
+  fatigueCheck, stallCount, latestOf } from "./insights.js";
+
+const APP_VERSION = "6.1.0";
+const BIG4 = ["back_squat", "bench", "deadlift", "ohp"];
+const FATIGUE_SET = ["back_squat", "bench", "bb_row", "deadlift", "ohp", "pullup", "push_press", "front_squat"];
+const LIFT_NAMES = { back_squat: "Squat", bench: "Bench", deadlift: "Deadlift", ohp: "Press",
+  bb_row: "Row", pullup: "Pull-ups", push_press: "Push press", front_squat: "Front squat" };
+
+/* one line of coaching on the Today screen — highest-priority signal wins */
+function coachLine(sessions, week) {
+  if (!sessions.length) return null;
+  if (isDeload(week))
+    return { tag: "Deload week", text: "Half the sets, same weights. Evidence says deloads are cheap insurance, not lost progress — the plan schedules them so you never pay interest on fatigue." };
+  const fat = fatigueCheck(sessions, FATIGUE_SET);
+  if (fat.flagged)
+    return { tag: "Fatigue signal", text: `${fat.ids.map((i) => LIFT_NAMES[i] || i).join(" and ")} slipped in the same week. Two lifts down at once usually means fatigue, not weakness — consider pulling the deload forward: half the sets, 10-20% lighter, for one week.` };
+  for (const id of BIG4) {
+    const n = stallCount(sessions, id);
+    if (n >= 3)
+      return { tag: "Watch", text: `${LIFT_NAMES[id]} stalled ${n} sessions, so today's plan drops it 10%. Rebuilding through the rep range is how the next PR gets set up — that's the system working.` };
+    if (n === 2)
+      return { tag: "Watch", text: `${LIFT_NAMES[id]} has been flat 2 sessions. One more and the plan resets it 10% to rebuild momentum — normal, not failure.` };
+  }
+  let best = null;
+  for (const id of BIG4) {
+    const v = liftVerdict(sessions, id);
+    if ((v.code === "fast" || v.code === "up") && v.t && (!best || v.t.kgPerWeek > best.t.kgPerWeek))
+      best = { ...v, id };
+  }
+  if (best)
+    return { tag: "On track", text: `${LIFT_NAMES[best.id]}: ${best.text.charAt(0).toLowerCase() + best.text.slice(1)}.` };
+  return null;
+}
 
 /* ============================================================
    v6 — standalone PWA build.
@@ -254,7 +288,7 @@ const fmtT = (s) => `${Math.floor(s / 60)}:${String(Math.max(0, s) % 60).padStar
 
 const KEY = "trainlog-v6";
 const AKEY = "trainlog-v6:active";
-const EMPTY = { sessions: [], startDate: null, swaps: {}, waist: [] };
+const EMPTY = { sessions: [], startDate: null, swaps: {}, waist: [], weight: [] };
 
 function summarize(ex, entry) {
   const d = entry.sets.filter((s) => s.done);
@@ -314,7 +348,14 @@ export default function TrainingLog() {
   const [active, setActiveRaw] = useState(null);
   const [stale, setStale] = useState(null);
   const [toast, setToast] = useState(null);
+  const [updateReady, setUpdateReady] = useState(null);
   const [hideInstall, setHideInstall] = useState(() => lsGet("tl-hide-install") === true);
+
+  useEffect(() => {
+    const h = (e) => setUpdateReady(e.detail);
+    window.addEventListener("sw-update-ready", h);
+    return () => window.removeEventListener("sw-update-ready", h);
+  }, []);
 
   /* every change to the live session is persisted immediately —
      this is what makes a mid-workout reload/kill recoverable */
@@ -405,21 +446,32 @@ export default function TrainingLog() {
       <div className="scroll">
         {screen === "today" && <Today sessions={sessions} week={week} nextDay={nextDay}
           onStart={start} swaps={state.swaps} go={setScreen} today={today}
+          coach={coachLine(sessions, week)}
           showInstall={!standalone && !hideInstall}
           onHideInstall={() => { lsSet("tl-hide-install", true); setHideInstall(true); }} />}
         {screen === "progress" && <Progress state={state} week={week}
           onDelete={(id) => persist({ ...state, sessions: sessions.filter((s) => s.id !== id) })}
           onWaist={(v) => persist({ ...state, waist: [...state.waist, { d: today, v: +v }] })}
+          onWeight={(v) => persist({ ...state, weight: [...(state.weight || []), { d: today, v: +v }] })}
           onExport={() => exportBackup(state)}
           onImport={async (parsed) => {
             await persist({ ...EMPTY, sessions: parsed.sessions,
-              startDate: parsed.startDate ?? null, swaps: parsed.swaps ?? {}, waist: parsed.waist ?? [] });
+              startDate: parsed.startDate ?? null, swaps: parsed.swaps ?? {},
+              waist: parsed.waist ?? [], weight: parsed.weight ?? [] });
             setToast(`Imported ${parsed.sessions.length} session${parsed.sessions.length === 1 ? "" : "s"}`);
           }}
           onBadImport={() => setToast("That file doesn't look like a backup")}
           onReset={async () => { await persist(EMPTY); setToast("Cleared"); }} />}
         {screen === "method" && <Method onBack={() => setScreen("today")} />}
       </div>
+      {updateReady && (
+        <button className="updatebar" onClick={() => {
+          try { updateReady.postMessage("SKIP_WAITING"); } catch (e) {}
+          setUpdateReady(null); setToast("Updating…");
+        }}>
+          A new version is ready — tap to update
+        </button>
+      )}
       {screen !== "method" && (
         <nav className="tabs">
           <button className={screen === "today" ? "on" : ""} onClick={() => setScreen("today")}>Today</button>
@@ -445,7 +497,7 @@ export default function TrainingLog() {
 
 /* ============================================================ */
 
-function Today({ sessions, week, nextDay, onStart, swaps, go, today, showInstall, onHideInstall }) {
+function Today({ sessions, week, nextDay, onStart, swaps, go, today, coach, showInstall, onHideInstall }) {
   const block = getBlock(week);
   const deload = isDeload(week);
   const mon = mondayOf(today);
@@ -466,6 +518,13 @@ function Today({ sessions, week, nextDay, onStart, swaps, go, today, showInstall
         {deload && <div className="flag">Deload week — half the sets, same weights</div>}
         <button className="big" onClick={() => onStart(nextDay)}>Start</button>
       </div>
+
+      {coach && (
+        <div className="coachcard">
+          <span className="coachtag">{coach.tag}</span>
+          <p>{coach.text}</p>
+        </div>
+      )}
 
       <div className="weekrow">
         <div className="track">
@@ -573,22 +632,13 @@ function advanceIntervals(a, now) {
 
 function Session({ active, setActive, sessions, onFinish, swaps, onSwap }) {
   const day = DAYS[active.day];
-  const i = active.exIdx ?? 0;
   const [drafts, setDrafts] = useState({});
-  const [edit, setEdit] = useState(null);
-  const [editDraft, setEditDraft] = useState({ reps: 0, load: 0 });
-  const [info, setInfo] = useState(false);
-  const [swapOpen, setSwapOpen] = useState(false);
+  const [open, setOpen] = useState(null);       // {j, k, editDone?} — expanded set editor
+  const [infoIdx, setInfoIdx] = useState(null); // exercise with the detail drawer open
+  const [swapIdx, setSwapIdx] = useState(null);
   const [exitAsk, setExitAsk] = useState(false);
+  const [pr, setPr] = useState(null);
   const [now, setNow] = useState(Date.now());
-
-  const ex = day.exercises[i];
-  const entry = active.exercises[i];
-  const setIdx = entry.sets.findIndex((s) => !s.done);
-  const allDone = setIdx === -1;
-  const isLast = i === day.exercises.length - 1;
-  const restSecs = ex.role === "primary" || ex.role === "power" ? 150 : ex.role === "secondary" ? 90 : 60;
-  const inWarmup = !active.warmup?.done;
 
   /* one clock, timestamp-driven: ticks every 500ms in the foreground
      and re-syncs the instant the app becomes visible again */
@@ -605,6 +655,8 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap }) {
       window.removeEventListener("pageshow", sync);
     };
   }, []);
+
+  useEffect(() => { if (!pr) return; const t = setTimeout(() => setPr(null), 3600); return () => clearTimeout(t); }, [pr]);
 
   /* keep the screen awake during a session (iOS 16.4+/18.4+) */
   useEffect(() => {
@@ -639,51 +691,87 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap }) {
 
   const elapsed = Math.floor((now - active.startedAt) / 1000);
   const restLeft = active.rest ? Math.max(0, Math.ceil((active.rest.endsAt - now) / 1000)) : 0;
-  const it = active.itimer && active.itimer.exIdx === i ? active.itimer : null;
-  const itLeft = it ? Math.max(0, Math.ceil((it.endsAt - now) / 1000)) : 0;
 
-  const draft = drafts[i] ?? {
-    reps: ex.kind === "time" ? +entry.target.t || 0 : +entry.target.r || 0,
-    load: +entry.target.w || 0,
+  const write = (j, k, patch) => setActive((a) => ({ ...a,
+    exercises: a.exercises.map((e, jj) => jj !== j ? e
+      : { ...e, sets: e.sets.map((s, kk) => (kk === k ? { ...s, ...patch } : s)) }) }));
+
+  const draftFor = (j) => {
+    const exDef = day.exercises[j], entry = active.exercises[j];
+    return drafts[j] ?? {
+      reps: exDef.kind === "time" ? +entry.target.t || 0 : +entry.target.r || 0,
+      load: +entry.target.w || 0,
+    };
   };
-  const setDraft = (patch) => setDrafts((d) => ({ ...d, [i]: { ...draft, ...patch } }));
+  const setDraft = (j, patch) => setDrafts((d) => ({ ...d, [j]: { ...draftFor(j), ...patch } }));
 
-  const write = (idx, patch) => setActive((a) => ({ ...a,
-    exercises: a.exercises.map((e, j) => j !== i ? e
-      : { ...e, sets: e.sets.map((s, k) => (k === idx ? { ...s, ...patch } : s)) }) }));
+  const restFor = (exDef) =>
+    exDef.role === "primary" || exDef.role === "power" ? 150 : exDef.role === "secondary" ? 90 : 60;
 
-  function nav(to) {
-    setEdit(null); setInfo(false); setSwapOpen(false);
-    setActive((a) => ({ ...a, exIdx: to, itimer: null }));
-  }
+  /* what last session's set k looked like, for the PREVIOUS column */
+  const prevSetsFor = (exDef) => {
+    const h = historyFor(sessions, exDef.id);
+    return h.length ? h[h.length - 1].e.sets.filter((s) => s.done) : null;
+  };
 
-  function logSet() {
+  const fmtSet = (exDef, w, r, t) => {
+    if (exDef.kind === "time") return fmtT(+t || 0);
+    if (exDef.kind === "interval") return "✓";
+    if (exDef.kind === "finisher") return "✓";
+    if (exDef.kind === "bwload") return +w > 0 ? `+${w} × ${r}` : `bw × ${r}`;
+    if (isLoaded(exDef)) return `${w} × ${r}`;
+    return `${r}`;
+  };
+
+  function completeSet(j, k) {
     ensureAudio();
-    if (edit !== null) {
-      if (ex.kind === "time") write(edit, { t: editDraft.reps });
-      else write(edit, { r: editDraft.reps, w: editDraft.load });
-      setEdit(null);
-      return;
+    const exDef = day.exercises[j];
+    const d = draftFor(j);
+    if (exDef.kind === "time") write(j, k, { t: d.reps, done: true });
+    else if (exDef.kind === "finisher") write(j, k, { done: true });
+    else if (exDef.kind === "interval") write(j, k, { r: 1, done: true });
+    else {
+      write(j, k, { r: d.reps, w: d.load, done: true });
+      if (isLoaded(exDef) || exDef.kind === "bwload") {
+        const hit = checkPR(sessions, exDef.id, d.load, d.reps, exDef.kind === "bwload");
+        if (hit) setPr(hit);
+      }
     }
-    if (setIdx === -1) return;
-    if (ex.kind === "time") write(setIdx, { t: draft.reps, done: true });
-    else if (ex.kind === "finisher") write(setIdx, { done: true });
-    else if (ex.kind === "interval") write(setIdx, { r: 1, done: true });
-    else write(setIdx, { r: draft.reps, w: draft.load, done: true });
-    if (!["finisher", "interval"].includes(ex.kind) && !active.backfill)
-      setActive((a) => ({ ...a, rest: { endsAt: Date.now() + restSecs * 1000, total: restSecs } }));
+    if (!["finisher", "interval"].includes(exDef.kind) && !active.backfill) {
+      const secs = restFor(exDef);
+      setActive((a) => ({ ...a, rest: { endsAt: Date.now() + secs * 1000, total: secs } }));
+    }
+    setOpen((o) => (o && o.j === j && o.k === k ? null : o));
   }
 
-  function tapDot(k) {
-    const s = entry.sets[k];
-    if (!s.done) return;
-    if (ex.kind === "finisher" || ex.kind === "interval") { write(k, { done: false }); return; }
-    setEdit(k);
-    setEditDraft({ reps: ex.kind === "time" ? +s.t || 0 : +s.r || 0, load: +s.w || 0 });
+  function tapRow(j, k) {
+    if (open && open.j === j && open.k === k) { setOpen(null); return; }
+    const exDef = day.exercises[j];
+    if (["finisher", "interval"].includes(exDef.kind)) return;
+    const s = active.exercises[j].sets[k];
+    if (s.done) {
+      setDrafts((d) => ({ ...d, [j]: {
+        reps: exDef.kind === "time" ? +s.t || 0 : +s.r || 0, load: +s.w || 0 } }));
+      setOpen({ j, k, editDone: true });
+    } else setOpen({ j, k });
   }
 
-  const addSet = () => setActive((a) => ({ ...a,
-    exercises: a.exercises.map((e, j) => j !== i ? e : { ...e, sets: [...e.sets, { w: "", r: "", t: "", done: false }] }) }));
+  function updateDone(j, k) {
+    const exDef = day.exercises[j], d = draftFor(j);
+    if (exDef.kind === "time") write(j, k, { t: d.reps });
+    else write(j, k, { r: d.reps, w: d.load });
+    setOpen(null);
+  }
+
+  const fillPrev = (j, p) => {
+    const exDef = day.exercises[j];
+    setDrafts((d) => ({ ...d, [j]: {
+      reps: exDef.kind === "time" ? +p.t || 0 : +p.r || 0, load: +p.w || 0 } }));
+  };
+
+  const addSet = (j) => setActive((a) => ({ ...a,
+    exercises: a.exercises.map((e, jj) => jj !== j ? e
+      : { ...e, sets: [...e.sets, { w: "", r: "", t: "", done: false }] }) }));
 
   function tryExit() {
     const logged = active.exercises.some((e) => e.sets.some((s) => s.done));
@@ -692,58 +780,10 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap }) {
 
   const totalSets = active.exercises.reduce((n, e) => n + e.sets.length, 0);
   const doneSets = active.exercises.reduce((n, e) => n + e.sets.filter((s) => s.done).length, 0);
-  const prev = historyFor(sessions, ex.id);
-  const lastTime = prev.length ? summarize(ex, prev[prev.length - 1].e) : null;
-  const editing = edit !== null;
-  const cur = editing ? editDraft : draft;
-  const setCur = editing ? (p) => setEditDraft({ ...editDraft, ...p }) : setDraft;
-  const pl = ex.kind === "bar" ? plates(cur.load) : null;
-  const wStep = ex.kind === "bar" || ex.kind === "bwload" ? 2.5 : ex.inc || 2.5;
-  const rStep = ex.kind === "time" ? 30 : ex.repStep || 1;
-  const unitLabel = ex.kind === "time" ? "" : ex.unitLabel || "reps";
-  const rounds = ex.rounds ?? entry.sets.length;
-
-  /* ---------- general warm-up before the lifting starts ---------- */
-  if (inWarmup) {
-    const items = warmupItems(active.day);
-    const startLifting = () => setActive((a) => ({ ...a, warmup: { ...a.warmup, done: true } }));
-    return (
-      <>
-        <header className="shead">
-          <button onClick={tryExit} aria-label="Close session">✕</button>
-          <div className="sprog"><i style={{ width: "0%" }} /></div>
-          <span>{fmtT(elapsed)}</span>
-        </header>
-        <div className="scroll">
-          <div className="page card">
-            <div className="kicker">Before you lift</div>
-            <h2 className="exname" style={{ marginTop: 10 }}>Warm-Up</h2>
-            <p className="wunote">Five minutes. Raise the temperature, grease today's patterns. Save static stretching for after.</p>
-            <div className="wulist">
-              {items.map((txt, k) => (
-                <button key={k} className={"wu" + (active.warmup.items[k] ? " on" : "")}
-                  onClick={() => setActive((a) => ({ ...a,
-                    warmup: { ...a.warmup, items: a.warmup.items.map((v, j) => (j === k ? !v : v)) } }))}>
-                  <i>{active.warmup.items[k] ? "✓" : k + 1}</i><span>{txt}</span>
-                </button>
-              ))}
-            </div>
-            <button className="big" onClick={startLifting}>Start lifting</button>
-            <button className="skip" onClick={startLifting}>Skip the warm-up</button>
-          </div>
-        </div>
-        {exitAsk && (
-          <div className="veil">
-            <div className="ask">
-              <p>Leave this workout?</p>
-              <button className="dangerYes" onClick={() => setActive(null)}>Discard workout</button>
-              <button className="ghost" onClick={() => setExitAsk(false)}>Keep training</button>
-            </div>
-          </div>
-        )}
-      </>
-    );
-  }
+  const anyDone = doneSets > 0;
+  const wuItems = warmupItems(active.day);
+  const inWarmup = active.warmup && !active.warmup.done && wuItems.length > 0;
+  const startLifting = () => setActive((a) => ({ ...a, warmup: { ...a.warmup, done: true } }));
 
   return (
     <>
@@ -757,141 +797,191 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap }) {
         <div className="restbar">
           <i style={{ width: (restLeft / active.rest.total) * 100 + "%" }} />
           <b>{fmtT(restLeft)}</b><span>rest</span>
+          <button onClick={() => setActive((a) => ({ ...a,
+            rest: { endsAt: a.rest.endsAt + 30000, total: a.rest.total + 30 } }))}>+30s</button>
           <button onClick={() => setActive((a) => ({ ...a, rest: null }))}>Skip</button>
         </div>
       )}
 
+      {pr && <div className="prflash">★ {pr.label}</div>}
+
       <div className="scroll">
-        <div className="page card">
-          <div className="exnav">
-            <button onClick={() => nav(Math.max(0, i - 1))} disabled={i === 0} aria-label="Previous exercise">‹</button>
-            <span>{i + 1} of {day.exercises.length}</span>
-            <button onClick={() => nav(Math.min(day.exercises.length - 1, i + 1))}
-              disabled={isLast} aria-label="Next exercise">›</button>
-          </div>
+        <div className="page">
 
-          <h2 className="exname">{swaps[ex.id] || ex.name}</h2>
-          <button className="swaplink" onClick={() => setSwapOpen(!swapOpen)}>
-            {swapOpen ? "Close" : "Station busy? Swap"}
-          </button>
-
-          {swapOpen && (
-            <div className="swaps">
-              <button className={!swaps[ex.id] ? "on" : ""} onClick={() => { onSwap(ex.id, null); setSwapOpen(false); }}>
-                {ex.name}</button>
-              {ex.alts.map((a) => (
-                <button key={a} className={swaps[ex.id] === a ? "on" : ""}
-                  onClick={() => { onSwap(ex.id, a); setSwapOpen(false); }}>{a}</button>))}
-            </div>
-          )}
-
-          {ex.kind !== "finisher" && (
-            <div className="dots">
-              {entry.sets.map((s, k) => (
-                <button key={k}
-                  className={"dot" + (s.done ? " done" : "") + (k === setIdx && !editing ? " now" : "") + (edit === k ? " editing" : "")}
-                  onClick={() => tapDot(k)}
-                  aria-label={s.done ? `Edit set ${k + 1}` : `Set ${k + 1}`}>
-                  {s.done ? (ex.kind === "interval" ? "✓" : ex.kind === "time" ? fmtT(+s.t || 0) : s.r) : k + 1}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {/* ---------- interval kinds get the timer ---------- */}
-          {ex.kind === "interval" && !allDone && (
-            <div className="ibox">
-              {it ? (
-                <>
-                  <div className={"iphase " + it.phase}>{it.phase === "work" ? "HARD" : "EASY"}</div>
-                  <div className="itime">{fmtT(itLeft)}</div>
-                  <div className="iround">Round {it.round} of {rounds}</div>
-                  <button className="ghost" onClick={() => setActive((a) => ({ ...a, itimer: null }))}>Stop timer</button>
-                </>
-              ) : (
-                <>
-                  <b>{Math.round(ex.work / 60) >= 1 ? `${Math.round(ex.work / 60)} min` : `${ex.work}s`} hard
-                     · {Math.round(ex.rest / 60) >= 1 ? `${Math.round(ex.rest / 60)} min` : `${ex.rest}s`} easy
-                     · {rounds} rounds</b>
-                  <p>{ex.note}</p>
-                  <button className="big" onClick={() => {
-                    ensureAudio(); beep(880);
-                    setActive((a) => ({ ...a, itimer: { exIdx: i, phase: "work", endsAt: Date.now() + ex.work * 1000, round: 1 } }));
-                  }}>
-                    Start timer</button>
-                  <button className="info" onClick={logSet}>Log a round without the timer</button>
-                </>
-              )}
-            </div>
-          )}
-
-          {ex.kind === "finisher" && !allDone && (
-            <div className="ibox"><b>{ex.scheme}</b><p>{ex.note}</p></div>
-          )}
-
-          {/* ---------- steppers: next set, or the set being edited ---------- */}
-          {((!allDone && !["finisher", "interval"].includes(ex.kind)) || editing) && (
-            <>
-              <div className="stepper">
-                <button onClick={() => setCur({ reps: Math.max(0, cur.reps - rStep) })} aria-label="Fewer">−</button>
-                <div className="num">
-                  <b>{ex.kind === "time" ? fmtT(cur.reps) : cur.reps}</b>
-                  {unitLabel && <span>{unitLabel}</span>}
+          {/* ---------- general day-start warm-up ---------- */}
+          {inWarmup ? (
+            <div className="excard">
+              <div className="exhead">
+                <div>
+                  <h2>Warm-Up</h2>
+                  <p className="exmeta">Five minutes. Raise the temperature, grease today's patterns.</p>
                 </div>
-                <button onClick={() => setCur({ reps: cur.reps + rStep })} aria-label="More">+</button>
               </div>
-
-              {(isLoaded(ex) || ex.kind === "bwload") && (
-                <div className="wrow">
-                  <button onClick={() => setCur({ load: Math.max(ex.kind === "bwload" ? 0 : ex.min || 0, cur.load - wStep) })}
-                    aria-label="Less weight">−</button>
-                  <span>{cur.load === 0 && ex.kind === "bwload" ? "Bodyweight" : `${cur.load} kg`}
-                    {ex.unit && cur.load > 0 ? <em>{ex.unit}</em> : null}</span>
-                  <button onClick={() => setCur({ load: cur.load + wStep })} aria-label="More weight">+</button>
-                </div>
-              )}
-            </>
-          )}
-
-          {allDone && !editing && (
-            <div className="ibox">
-              <b>{summarize(ex, entry)}</b>
-              <p>All {ex.kind === "interval" ? "rounds" : "sets"} logged</p>
-              {!["finisher", "interval"].includes(ex.kind) && (
-                <button className="ghost" onClick={addSet}>Add another set</button>)}
+              <div className="wulist">
+                {wuItems.map((txt, k) => (
+                  <button key={k} className={"wu" + (active.warmup.items[k] ? " on" : "")}
+                    onClick={() => setActive((a) => ({ ...a,
+                      warmup: { ...a.warmup, items: a.warmup.items.map((v, jj) => (jj === k ? !v : v)) } }))}>
+                    <i>{active.warmup.items[k] ? "✓" : k + 1}</i><span>{txt}</span>
+                  </button>
+                ))}
+              </div>
+              <button className="big" onClick={startLifting}>Done — start lifting</button>
             </div>
-          )}
-
-          {editing ? (
-            <>
-              <button className="big log" onClick={logSet}>Update set {edit + 1}</button>
-              <div className="editrow">
-                <button onClick={() => { write(edit, { done: false }); setEdit(null); }}>Remove set</button>
-                <button onClick={() => setEdit(null)}>Cancel</button>
-              </div>
-            </>
-          ) : !allDone && !["finisher", "interval"].includes(ex.kind) ? (
-            <button className="big log" onClick={logSet}>Log set {setIdx + 1}</button>
-          ) : !allDone && ex.kind === "finisher" ? (
-            <button className="big log" onClick={logSet}>Mark done</button>
+          ) : wuItems.length > 0 && !active.backfill ? (
+            <div className="wuline">Warm-up ✓</div>
           ) : null}
 
-          {allDone && !isLast && <button className="big" onClick={() => nav(i + 1)}>Next exercise</button>}
-          {allDone && isLast && <button className="big" onClick={onFinish}>Finish session</button>}
+          {/* ---------- one card per exercise ---------- */}
+          {day.exercises.map((exDef, j) => {
+            const entry = active.exercises[j];
+            const d = draftFor(j);
+            const prevSets = prevSetsFor(exDef);
+            const nextIdx = entry.sets.findIndex((s) => !s.done);
+            const allDoneJ = nextIdx === -1;
+            const it = active.itimer && active.itimer.exIdx === j ? active.itimer : null;
+            const itLeft = it ? Math.max(0, Math.ceil((it.endsAt - now) / 1000)) : 0;
+            const rounds = exDef.rounds ?? entry.sets.length;
+            const pl = exDef.kind === "bar" ? plates(d.load) : null;
+            const wStep = exDef.kind === "bar" || exDef.kind === "bwload" ? 2.5 : exDef.inc || 2.5;
+            const rStep = exDef.kind === "time" ? 30 : exDef.repStep || 1;
+            const unitLabel = exDef.kind === "time" ? "" : exDef.unitLabel || "reps";
+            const h = historyFor(sessions, exDef.id);
+            const lastTime = h.length ? summarize(exDef, h[h.length - 1].e) : null;
+            const showRows = exDef.kind !== "finisher";
+            const editable = !["finisher", "interval"].includes(exDef.kind);
 
-          <button className="info" onClick={() => setInfo(!info)}>{info ? "Hide detail" : "Detail"}</button>
-          {info && (
-            <div className="detail">
-              <div><b>Aim</b>{entry.rir || "—"}</div>
-              <div><b>Why</b>{entry.reason}</div>
-              {pl && <div><b>Load</b>{pl}</div>}
-              {lastTime && <div><b>Last</b>{lastTime}</div>}
-              <div><b>Form</b>{ex.note}</div>
-            </div>
-          )}
+            return (
+              <div key={exDef.id} className={"excard" + (allDoneJ ? " donecard" : "")}>
+                <div className="exhead">
+                  <div>
+                    <h2>{swaps[exDef.id] || exDef.name}</h2>
+                    <p className="exmeta">{entry.reason}{entry.rir ? ` · ${entry.rir}` : ""}</p>
+                  </div>
+                  <button className="exinfo" onClick={() => { setInfoIdx(infoIdx === j ? null : j); setSwapIdx(null); }}
+                    aria-label="Exercise detail">i</button>
+                </div>
 
-          {!isLast && <button className="skip" onClick={() => nav(i + 1)}>Skip this exercise</button>}
-          {isLast && !allDone && <button className="skip" onClick={onFinish}>End session here</button>}
+                {infoIdx === j && (
+                  <>
+                    <div className="detail">
+                      <div><b>Aim</b>{entry.rir || "—"}</div>
+                      {lastTime && <div><b>Last</b>{lastTime}</div>}
+                      <div><b>Form</b>{exDef.note}</div>
+                    </div>
+                    <button className="swaplink" onClick={() => setSwapIdx(swapIdx === j ? null : j)}>
+                      {swapIdx === j ? "Close" : "Station busy? Swap"}
+                    </button>
+                    {swapIdx === j && (
+                      <div className="swaps">
+                        <button className={!swaps[exDef.id] ? "on" : ""}
+                          onClick={() => { onSwap(exDef.id, null); setSwapIdx(null); }}>{exDef.name}</button>
+                        {exDef.alts.map((a) => (
+                          <button key={a} className={swaps[exDef.id] === a ? "on" : ""}
+                            onClick={() => { onSwap(exDef.id, a); setSwapIdx(null); }}>{a}</button>))}
+                      </div>
+                    )}
+                  </>
+                )}
+
+                {/* interval timer */}
+                {exDef.kind === "interval" && !allDoneJ && (
+                  <div className="ibox">
+                    {it ? (
+                      <>
+                        <div className={"iphase " + it.phase}>{it.phase === "work" ? "HARD" : "EASY"}</div>
+                        <div className="itime">{fmtT(itLeft)}</div>
+                        <div className="iround">Round {it.round} of {rounds}</div>
+                        <button className="ghost" onClick={() => setActive((a) => ({ ...a, itimer: null }))}>Stop timer</button>
+                      </>
+                    ) : (
+                      <>
+                        <b>{Math.round(exDef.work / 60) >= 1 ? `${Math.round(exDef.work / 60)} min` : `${exDef.work}s`} hard
+                           · {Math.round(exDef.rest / 60) >= 1 ? `${Math.round(exDef.rest / 60)} min` : `${exDef.rest}s`} easy
+                           · {rounds} rounds</b>
+                        <p>{exDef.note}</p>
+                        <button className="big" onClick={() => {
+                          ensureAudio(); beep(880);
+                          setActive((a) => ({ ...a, itimer: { exIdx: j, phase: "work", endsAt: Date.now() + exDef.work * 1000, round: 1 } }));
+                        }}>Start timer</button>
+                        <button className="info" onClick={() => completeSet(j, nextIdx)}>Log a round without the timer</button>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {exDef.kind === "finisher" && (
+                  <div className="ibox slim">
+                    <b>{exDef.scheme}</b>
+                    <p>{exDef.note}</p>
+                    <button className={"sck wide" + (entry.sets[0].done ? " on" : "")}
+                      onClick={() => entry.sets[0].done ? write(j, 0, { done: false }) : completeSet(j, 0)}>
+                      {entry.sets[0].done ? "Done ✓" : "Mark done"}</button>
+                  </div>
+                )}
+
+                {/* set table */}
+                {showRows && (
+                  <div className="setrows">
+                    <div className="shdr"><span>set</span><span>previous</span><span>{exDef.kind === "time" ? "time" : "today"}</span><span /></div>
+                    {entry.sets.map((s, k) => {
+                      const p = prevSets && prevSets[k];
+                      const isOpen = open && open.j === j && open.k === k;
+                      return (
+                        <div key={k}>
+                          <div className={"srow" + (s.done ? " done" : "") + (k === nextIdx ? " next" : "")}>
+                            <span className="snum">{k + 1}</span>
+                            <button className="sprev" disabled={!p || !editable}
+                              onClick={() => { if (p) fillPrev(j, p); }}>
+                              {p ? fmtSet(exDef, p.w, p.r, p.t) : "—"}
+                            </button>
+                            <button className="sval" onClick={() => tapRow(j, k)} disabled={!editable && !s.done}>
+                              {s.done ? fmtSet(exDef, s.w, s.r, s.t)
+                                : editable ? fmtSet(exDef, d.load, d.reps, d.reps) : "—"}
+                            </button>
+                            <button className={"sck" + (s.done ? " on" : "")} aria-label={s.done ? "Undo set" : "Complete set"}
+                              onClick={() => s.done
+                                ? (["finisher", "interval"].includes(exDef.kind) || true) && write(j, k, { done: false })
+                                : completeSet(j, k)}>✓</button>
+                          </div>
+
+                          {isOpen && (
+                            <div className="seteditor">
+                              <div className="stepper">
+                                <button onClick={() => setDraft(j, { reps: Math.max(0, d.reps - rStep) })} aria-label="Fewer">−</button>
+                                <div className="num">
+                                  <b>{exDef.kind === "time" ? fmtT(d.reps) : d.reps}</b>
+                                  {unitLabel && <span>{unitLabel}</span>}
+                                </div>
+                                <button onClick={() => setDraft(j, { reps: d.reps + rStep })} aria-label="More">+</button>
+                              </div>
+                              {(isLoaded(exDef) || exDef.kind === "bwload") && (
+                                <div className="wrow">
+                                  <button onClick={() => setDraft(j, { load: Math.max(exDef.kind === "bwload" ? 0 : exDef.min || 0, d.load - wStep) })}
+                                    aria-label="Less weight">−</button>
+                                  <span>{d.load === 0 && exDef.kind === "bwload" ? "Bodyweight" : `${d.load} kg`}
+                                    {exDef.unit && d.load > 0 ? <em>{exDef.unit}</em> : null}</span>
+                                  <button onClick={() => setDraft(j, { load: d.load + wStep })} aria-label="More weight">+</button>
+                                </div>
+                              )}
+                              {pl && <div className="plline">{pl}</div>}
+                              <button className="big log" onClick={() => open.editDone ? updateDone(j, k) : completeSet(j, k)}>
+                                {open.editDone ? `Update set ${k + 1}` : `Log set ${k + 1}`}</button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {editable && <button className="addset" onClick={() => addSet(j)}>+ Add a set</button>}
+              </div>
+            );
+          })}
+
+          <button className="big finish" onClick={onFinish}>
+            {anyDone ? "Finish session" : "Discard session"}</button>
         </div>
       </div>
 
@@ -968,9 +1058,28 @@ function Calendar({ sessions }) {
   );
 }
 
-function Progress({ state, week, onDelete, onWaist, onExport, onImport, onBadImport, onReset }) {
+function Spark({ series }) {
+  const pts = series.slice(-14);
+  if (pts.length < 2) return null;
+  const vs = pts.map((p) => p.v);
+  const min = Math.min(...vs), max = Math.max(...vs);
+  const W = 260, H = 40, pad = 3;
+  const x = (i) => pad + (i / (pts.length - 1)) * (W - 2 * pad);
+  const y = (v) => (max === min ? H / 2 : pad + (1 - (v - min) / (max - min)) * (H - 2 * pad));
+  return (
+    <svg className="spark" viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" aria-hidden="true">
+      <polyline points={pts.map((p, i) => `${x(i)},${y(p.v)}`).join(" ")}
+        fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" strokeLinecap="round" />
+      <circle cx={x(pts.length - 1)} cy={y(vs[vs.length - 1])} r="3" fill="currentColor" />
+    </svg>
+  );
+}
+
+function Progress({ state, week, onDelete, onWaist, onWeight, onExport, onImport, onBadImport, onReset }) {
   const { sessions, startDate, waist } = state;
+  const weight = state.weight || [];
   const [wv, setWv] = useState("");
+  const [bwv, setBwv] = useState("");
   const [confirm, setConfirm] = useState(false);
   const [showAll, setShowAll] = useState(false);
   const [pendingImport, setPendingImport] = useState(null);
@@ -1032,11 +1141,71 @@ function Progress({ state, week, onDelete, onWaist, onExport, onImport, onBadImp
         ))}
       </div>
 
-      <h3 className="h3">Waist</h3>
+      {(() => {
+        const bw = latestOf(weight);
+        const cards = BIG4.map((id) => ({ id, series: e1rmSeries(sessions, id) }))
+          .filter((c) => c.series.length > 0);
+        if (!cards.length) return null;
+        const ms = milestonesFor(sessions, bw);
+        return (
+          <>
+            <h3 className="h3">Strength</h3>
+            {!bw && <p className="datanote" style={{ margin: "0 0 12px" }}>
+              Log your bodyweight below to unlock strength standards.</p>}
+            <div className="lifts">
+              {cards.map(({ id, series }) => {
+                const cur = series[series.length - 1];
+                const v = liftVerdict(sessions, id);
+                const std = standardFor(id, cur.v, bw);
+                return (
+                  <div key={id} className="liftcard">
+                    <div className="lifttop">
+                      <b>{LIFT_NAMES[id]}</b>
+                      <span className="lifte1">{Math.round(cur.v)}kg <em>est. 1RM</em></span>
+                    </div>
+                    <Spark series={series} />
+                    <p className={"liftverdict v-" + v.code}>{v.text}</p>
+                    {std && std.level && (
+                      <div className="stdrow">
+                        <span>{std.level}</span>
+                        {std.next && <div className="stdbar"><i style={{ width: std.prog * 100 + "%" }} /></div>}
+                        {std.next && <span className="stdnext">{std.next.name} at {Math.round(std.next.kg)}kg</span>}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {(ms.next.length > 0 || ms.done.length > 0) && (
+              <>
+                <h3 className="h3">Milestones</h3>
+                <div className="mslist">
+                  {ms.next.slice(0, 3).map((m) => (
+                    <div key={m.exId + m.kg} className="msrow">
+                      <span className="msmain"><b>{m.label}</b>
+                        <em>{m.toGo > 0 ? `${m.toGo}kg to go` : "within reach"}</em></span>
+                      <div className="msbar"><i style={{ width: Math.min(100, (m.top / m.kg) * 100) + "%" }} /></div>
+                    </div>
+                  ))}
+                  {ms.done.slice(0, 5).map((m) => (
+                    <div key={"d" + m.exId + m.kg} className="msrow done">
+                      <span className="msmain"><b>★ {m.label}</b><em>{prettyDate(m.date)}</em></span>
+                    </div>
+                  ))}
+                </div>
+              </>
+            )}
+          </>
+        );
+      })()}
+
+      <h3 className="h3">Body</h3>
       <div className="waist">
-        <p>At the navel, first thing in the morning. Target under <b>90cm</b> — the South Asian threshold.</p>
+        <p>Waist at the navel, first thing in the morning. Target under <b>90cm</b> — the South Asian threshold.
+          Bodyweight is what your strength standards are measured against.</p>
         <div className="waistin">
-          <input type="text" inputMode="decimal" value={wv} placeholder="cm"
+          <input type="text" inputMode="decimal" value={wv} placeholder="waist cm"
             onChange={(e) => setWv(e.target.value.replace(/[^0-9.]/g, ""))} />
           <button onClick={() => { if (wv) { onWaist(wv); setWv(""); } }}>Log</button>
         </div>
@@ -1044,6 +1213,18 @@ function Progress({ state, week, onDelete, onWaist, onExport, onImport, onBadImp
           <div className="waistout"><b>{latest.v}cm</b>
             {first && first.v !== latest.v &&
               <em>{latest.v < first.v ? "−" : "+"}{Math.abs(latest.v - first.v).toFixed(1)}cm since you started</em>}
+          </div>
+        )}
+        <div className="waistin" style={{ marginTop: 12 }}>
+          <input type="text" inputMode="decimal" value={bwv} placeholder="weight kg"
+            onChange={(e) => setBwv(e.target.value.replace(/[^0-9.]/g, ""))} />
+          <button onClick={() => { if (bwv) { onWeight(bwv); setBwv(""); } }}>Log</button>
+        </div>
+        {weight.length > 0 && (
+          <div className="waistout"><b>{weight[weight.length - 1].v}kg</b>
+            {weight.length > 1 && weight[0].v !== weight[weight.length - 1].v &&
+              <em>{weight[weight.length - 1].v < weight[0].v ? "−" : "+"}
+                {Math.abs(weight[weight.length - 1].v - weight[0].v).toFixed(1)}kg since you started</em>}
           </div>
         )}
       </div>
@@ -1095,6 +1276,8 @@ function Progress({ state, week, onDelete, onWaist, onExport, onImport, onBadImp
           <button className="ghost" onClick={() => setConfirm(false)}>Cancel</button>
         </div>
       )}
+
+      <p className="version">Training Log v{APP_VERSION}</p>
     </div>
   );
 }
@@ -1119,6 +1302,12 @@ function Method({ onBack }) {
       "South Asian men carry more visceral fat at a given weight, so the risk thresholds are lower: 90cm waist and BMI 23, against 94cm and 25 for European populations."],
     ["Outside the gym",
       "8-10k steps daily burns more than the three lifts combined. 120-150g protein. Seven hours of sleep — with your job, that's probably the real bottleneck."],
+    ["How the app judges progress",
+      "Each big lift gets an estimated 1RM from your best set of ten reps or fewer (weight × (1 + reps÷30)), plotted over time. Verdicts compare that trendline to realistic paces: novices add weight near-weekly; past six months, +2.5kg a month on a press is genuinely good. Gains slowing inside year one isn't the program failing — it's the curve everyone rides."],
+    ["Deloads are insurance, not magic",
+      "A 2024 trial found a mid-block deload cost nothing in muscle versus training straight through. But fatigue debt is real, and it shows up as several lifts slipping in the same week. So the deload stays scheduled every 8th week, the app tells you when the data says to pull it forward, and one flat session is never treated as a crisis."],
+    ["Milestones and standards",
+      "Plate milestones (60, 100, 140kg…) are absolute and every gym understands them. Strength standards (Novice → Elite) compare your estimated 1RM to bodyweight ratios drawn from ~25 million logged lifts. They describe where you are, not who you are — trends matter more than labels."],
   ];
   return (
     <div className="page">
@@ -1217,13 +1406,49 @@ function Style() {
 .restbar button{position:relative;background:none;border:1px solid var(--line);color:var(--text);border-radius:8px;
   padding:7px 13px;font-size:12px;cursor:pointer;font-family:var(--sans)}
 
-.card{text-align:center}
-.exnav{display:flex;align-items:center;justify-content:space-between;margin-bottom:20px}
-.exnav button{background:var(--card);border:1px solid var(--line);color:var(--text);width:42px;height:42px;
-  border-radius:11px;font-size:20px;line-height:1;cursor:pointer}
-.exnav button:disabled{opacity:.28;cursor:default}
-.exnav span{font-family:var(--mono);font-size:11.5px;color:var(--muted);letter-spacing:.08em}
-.exname{font-size:27px;font-weight:750;letter-spacing:-.025em;margin:0;line-height:1.15}
+.excard{margin-top:14px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;
+  text-align:left}
+.excard.donecard{opacity:.72}
+.exhead{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.exhead h2{font-size:18px;font-weight:750;letter-spacing:-.02em;margin:0;line-height:1.2}
+.exmeta{margin:5px 0 0;font-size:11.5px;color:var(--muted);line-height:1.45}
+.exinfo{flex:none;width:30px;height:30px;border-radius:9px;background:var(--card2);border:1px solid var(--line);
+  color:var(--muted);font-family:var(--mono);font-size:12px;cursor:pointer;font-style:italic}
+.setrows{margin-top:14px;display:flex;flex-direction:column;gap:6px}
+.shdr{display:grid;grid-template-columns:24px 1fr 1.2fr 40px;gap:8px;font-family:var(--mono);font-size:9px;
+  letter-spacing:.1em;text-transform:uppercase;color:#565E51;padding:0 2px 2px}
+.srow{display:grid;grid-template-columns:24px 1fr 1.2fr 40px;gap:8px;align-items:center}
+.snum{font-family:var(--mono);font-size:11px;color:var(--muted);text-align:center}
+.sprev{background:none;border:none;color:#6B7565;font-family:var(--mono);font-size:11.5px;text-align:left;
+  padding:10px 2px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sprev:disabled{cursor:default}
+.sval{background:var(--card2);border:1px solid var(--line);border-radius:9px;color:var(--muted);
+  font-family:var(--mono);font-size:13px;padding:0 8px;cursor:pointer;text-align:center;min-height:40px;
+  white-space:nowrap;overflow:hidden}
+.srow.next .sval{border-color:var(--acc);color:var(--text)}
+.srow.done .sval{background:transparent;border-color:transparent;color:var(--text)}
+.sck{width:40px;height:40px;border-radius:9px;background:var(--card2);border:1px solid var(--line);
+  color:var(--muted);font-size:14px;cursor:pointer}
+.sck.on{background:var(--acc);border-color:var(--acc);color:var(--accText)}
+.sck.wide{width:100%;margin-top:14px;height:46px;font-family:var(--sans);font-size:13.5px}
+.seteditor{margin-top:6px;padding:14px;background:var(--card2);border-radius:12px}
+.seteditor .stepper{margin-top:4px}
+.seteditor .stepper button{width:52px;height:58px;background:var(--card)}
+.seteditor .num b{font-size:36px}
+.seteditor .wrow button{background:var(--card)}
+.seteditor .big.log{margin-top:16px;padding:15px;font-size:15.5px}
+.addset{margin-top:12px;background:none;border:none;color:var(--muted);font-size:12px;cursor:pointer;
+  font-family:var(--sans);text-decoration:underline;text-underline-offset:3px}
+.wuline{margin-top:14px;padding:13px 16px;background:var(--card);border:1px solid var(--line);border-radius:12px;
+  color:var(--muted);font-size:12.5px;font-family:var(--mono)}
+.big.finish{margin:26px 0 10px}
+.ibox.slim{margin-top:14px;padding:16px}
+.prflash{position:absolute;top:60px;left:50%;transform:translateX(-50%);z-index:7;padding:10px 18px;
+  border-radius:999px;background:var(--acc);color:var(--accText);font-size:13px;font-weight:700;
+  letter-spacing:-.01em;white-space:nowrap;box-shadow:0 10px 28px rgba(0,0,0,.5);
+  animation:prpop .35s cubic-bezier(.2,1.6,.4,1)}
+@keyframes prpop{0%{transform:translateX(-50%) scale(.6);opacity:0}100%{transform:translateX(-50%) scale(1);opacity:1}}
+.plline{margin-top:10px;font-family:var(--mono);font-size:11px;color:var(--muted);letter-spacing:.04em}
 .swaplink{background:none;border:none;color:var(--muted);font-size:12.5px;margin-top:10px;cursor:pointer;
   font-family:var(--sans);text-decoration:underline;text-underline-offset:3px}
 .swaps{margin-top:14px;border:1px solid var(--line);border-radius:11px;overflow:hidden;text-align:left}
@@ -1232,9 +1457,8 @@ function Style() {
 .swaps button:last-child{border-bottom:none}
 .swaps button.on{color:var(--acc)}
 
-.wunote{margin:12px 0 0;font-size:13px;color:var(--muted);line-height:1.55}
-.wulist{margin-top:20px;border:1px solid var(--line);border-radius:12px;overflow:hidden;text-align:left}
-.wu{display:flex;gap:12px;width:100%;background:var(--card);border:none;border-bottom:1px solid var(--line);
+.wulist{margin-top:14px;border:1px solid var(--line);border-radius:12px;overflow:hidden;text-align:left}
+.wu{display:flex;gap:12px;width:100%;background:var(--card2);border:none;border-bottom:1px solid var(--line);
   color:var(--text);padding:14px;font-size:13.5px;cursor:pointer;font-family:var(--sans);text-align:left;
   line-height:1.45;align-items:center}
 .wu:last-child{border-bottom:none}
@@ -1242,13 +1466,6 @@ function Style() {
   justify-content:center;font-family:var(--mono);font-size:11px;color:var(--muted);font-style:normal}
 .wu.on i{background:var(--acc);border-color:var(--acc);color:var(--accText)}
 .wu.on span{color:var(--muted)}
-
-.dots{display:flex;justify-content:center;gap:8px;margin:24px 0 4px;flex-wrap:wrap}
-.dot{min-width:44px;height:44px;border-radius:11px;background:var(--card);border:1px solid var(--line);
-  color:var(--muted);font-family:var(--mono);font-size:13.5px;cursor:default;padding:0 8px}
-.dot.done{background:var(--acc);border-color:var(--acc);color:var(--accText);cursor:pointer}
-.dot.now{border-color:var(--acc);color:var(--acc)}
-.dot.editing{box-shadow:0 0 0 2px var(--bg),0 0 0 4px var(--acc)}
 
 .stepper{display:flex;align-items:center;justify-content:center;gap:8px;margin-top:22px}
 .stepper button{width:62px;height:74px;border-radius:14px;background:var(--card);border:1px solid var(--line);
@@ -1264,7 +1481,7 @@ function Style() {
 .wrow>span{flex:1;max-width:172px;font-family:var(--mono);font-size:19px;color:var(--acc)}
 .wrow em{display:block;font-style:normal;font-size:9.5px;color:var(--muted);letter-spacing:.06em;margin-top:3px}
 
-.ibox{margin-top:24px;padding:22px;background:var(--card);border:1px solid var(--line);border-radius:14px}
+.ibox{margin-top:14px;padding:20px;background:var(--card2);border:1px solid var(--line);border-radius:12px;text-align:center}
 .ibox b{display:block;font-family:var(--mono);font-size:17px;color:var(--acc);line-height:1.4}
 .ibox p{margin:12px 0 0;font-size:13px;color:var(--muted);line-height:1.55;text-align:left}
 .iphase{font-family:var(--mono);font-size:12px;letter-spacing:.22em;color:var(--muted)}
@@ -1330,6 +1547,38 @@ function Style() {
 .cell.dl{border-style:dashed;border-color:#5A6055}
 .cell.now{box-shadow:0 0 0 2px var(--bg),0 0 0 3px var(--chalk)}
 
+.coachcard{margin-top:14px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.coachtag{font-family:var(--mono);font-size:9.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--acc)}
+.coachcard p{margin:7px 0 0;font-size:13px;color:var(--text);line-height:1.55}
+
+.lifts{display:flex;flex-direction:column;gap:10px}
+.liftcard{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.lifttop{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.lifttop b{font-size:14.5px;font-weight:700;letter-spacing:-.01em}
+.lifte1{font-family:var(--mono);font-size:15px}
+.lifte1 em{font-style:normal;font-size:9.5px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase;margin-left:4px}
+.spark{display:block;width:100%;height:40px;margin:10px 0 2px;color:var(--chalk);opacity:.9}
+.liftverdict{margin:8px 0 0;font-size:12px;color:var(--muted);line-height:1.5}
+.liftverdict.v-fast,.liftverdict.v-up{color:var(--green)}
+.liftverdict.v-down{color:var(--yellow)}
+.stdrow{display:flex;align-items:center;gap:10px;margin-top:10px}
+.stdrow>span{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--text);white-space:nowrap}
+.stdrow .stdnext{color:var(--muted);text-transform:none;letter-spacing:.02em}
+.stdbar{flex:1;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+.stdbar i{display:block;height:100%;background:var(--chalk)}
+
+.mslist{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.msrow{padding:13px 14px;border-bottom:1px solid var(--line)}
+.msrow:last-child{border-bottom:none}
+.msmain{display:flex;justify-content:space-between;gap:12px;align-items:baseline}
+.msmain b{font-size:13px;font-weight:600;letter-spacing:-.01em}
+.msmain em{font-style:normal;font-family:var(--mono);font-size:10.5px;color:var(--muted);white-space:nowrap}
+.msbar{margin-top:9px;height:4px;background:var(--line);border-radius:2px;overflow:hidden}
+.msbar i{display:block;height:100%;background:var(--chalk)}
+.msrow.done .msmain b{color:var(--muted);font-weight:500}
+
+.version{margin:26px 0 0;text-align:center;font-family:var(--mono);font-size:10px;color:#565E51;letter-spacing:.08em}
+
 .waist{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px}
 .waist p{margin:0 0 14px;font-size:13px;color:var(--muted);line-height:1.55}
 .waist b{color:var(--green)}
@@ -1368,6 +1617,8 @@ function Style() {
 .why b{display:block;font-size:15px;font-weight:700;letter-spacing:-.015em;margin-bottom:8px}
 .why p{margin:0;font-size:13.5px;line-height:1.6;color:var(--muted)}
 
+.updatebar{flex:none;background:var(--card2);border:none;border-top:1px solid var(--line);color:var(--text);
+  padding:13px;font-size:12.5px;cursor:pointer;font-family:var(--sans);width:100%}
 .tabs{display:flex;border-top:1px solid var(--line);flex:none;background:var(--bg);
   padding-bottom:env(safe-area-inset-bottom)}
 .tabs button{flex:1;background:none;border:none;color:var(--muted);padding:16px 0 18px;font-size:13px;
