@@ -27,11 +27,11 @@ export function bestE1rm(entry) {
 
 /* time series of best e1RM per session for one exercise id:
    [{date, v, w, r}] oldest → newest */
-export function e1rmSeries(sessions, exId) {
+export function e1rmSeries(sessions, exId, entryFilter) {
   const out = [];
   for (const s of sessions) {
     const entry = s.exercises.find((x) => x.id === exId);
-    if (!entry) continue;
+    if (!entry || (entryFilter && !entryFilter(entry))) continue;
     const best = bestE1rm(entry);
     if (best) out.push({ date: s.date, v: best.v, w: best.w, r: best.r });
   }
@@ -56,13 +56,17 @@ export function bestWeight(sessions, exId) {
    Returns null or {kind, label} — kinds ranked: weight > e1rm > reps.
    bodyweightMode (dips/pull-ups): weight-0 sets count, rep PRs are
    per added load, and e1RM is skipped (meaningless on added load). */
-export function checkPR(sessions, exId, w, r, bodyweightMode = false) {
+export function checkPR(sessions, exId, w, r, bodyweightMode = false, variant = null, legacyMatches = true) {
   w = +w || 0; r = +r;
   if (!r || (!bodyweightMode && !w)) return null;
   let maxW = -1, maxE = 0, maxRepsAtW = 0, any = false;
   for (const s of sessions) {
     const entry = s.exercises.find((x) => x.id === exId);
     if (!entry) continue;
+    // a PR only counts against the same movement's history; entries
+    // logged before variant tracking belong to the base equipment kind
+    if (entry.variant === undefined ? !legacyMatches
+      : (entry.variant || null) !== (variant || null)) continue;
     for (const set of doneSets(entry)) {
       const sw = +set.w || 0;
       if (!(+set.r > 0) || (!bodyweightMode && !(sw > 0))) continue;
@@ -143,11 +147,11 @@ export function standardFor(exId, e1, bw) {
 }
 
 /* local history helpers (self-contained on purpose) */
-const entriesFor = (sessions, exId) => {
+const entriesFor = (sessions, exId, filter) => {
   const out = [];
   for (const s of sessions) {
     const e = s.exercises.find((x) => x.id === exId);
-    if (e && e.sets.some((x) => x.done)) out.push({ date: s.date, e });
+    if (e && e.sets.some((x) => x.done) && (!filter || filter(e))) out.push({ date: s.date, e });
   }
   return out;
 };
@@ -156,8 +160,8 @@ const minLoad = (e) => { const d = doneSets(e); return d.length ? Math.min(...d.
 
 /* consecutive sessions without a load or rep improvement (the same
    rule the progression engine deloads on at 3) */
-export function stallCount(sessions, exId) {
-  const h = entriesFor(sessions, exId);
+export function stallCount(sessions, exId, filter) {
+  const h = entriesFor(sessions, exId, filter);
   let stalls = 0;
   for (let i = h.length - 1; i > 0; i--) {
     const c = h[i].e, p = h[i - 1].e;
@@ -188,15 +192,15 @@ export function fatigueCheck(sessions, exIds) {
    early intermediate ≈ +2.5kg/mo upper, +2.5-5kg/mo lower; everyone's
    curve flattens hard inside the first 1-2 years (Steele model). */
 const LOWER_BODY = ["back_squat", "deadlift", "front_squat", "bb_rdl"];
-export function liftVerdict(sessions, exId, today = new Date()) {
-  const series = e1rmSeries(sessions, exId);
+export function liftVerdict(sessions, exId, today = new Date(), entryFilter) {
+  const series = e1rmSeries(sessions, exId, entryFilter);
   if (series.length < 3) return { code: "new", text: "Logging — trend appears after 3 sessions" };
   const t = trend(series, 42, today);
   if (!t) return { code: "new", text: "Not enough recent sessions for a trend" };
   const lower = LOWER_BODY.includes(exId);
   const on = lower ? 0.55 : 0.3;   // kg/week ≈ solid intermediate pace
   const fast = lower ? 1.2 : 0.7;  // ≈ novice-speed gains
-  const stalls = stallCount(sessions, exId);
+  const stalls = stallCount(sessions, exId, entryFilter);
   if (stalls >= 3)
     return { code: "stall", text: `Stalled ${stalls} sessions — the plan resets it 10% next time to rebuild momentum`, t };
   if (stalls >= 2)
@@ -218,11 +222,11 @@ const PLATE_MARKS = [60, 100, 140, 180, 220];
 const RATIO_MARKS = { bench: 1.0, back_squat: 1.5, deadlift: 2.0, ohp: 0.75 };
 const PLATE_LABEL = { 60: "1 plate a side", 100: "2 plates", 140: "3 plates", 180: "4 plates", 220: "5 plates" };
 
-export function milestonesFor(sessions, bw) {
+export function milestonesFor(sessions, bw, entryFilter) {
   const done = [], next = [];
   for (const exId of Object.keys(STANDARDS)) {
     const name = STANDARDS[exId].name;
-    const hist = entriesFor(sessions, exId);
+    const hist = entriesFor(sessions, exId, entryFilter);
     if (!hist.length) continue;
     let top = 0;
     const firstAt = (kg) => {

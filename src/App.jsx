@@ -3,7 +3,7 @@ import { dbGet, dbSet, lsGet, lsSet, requestPersistence } from "./db.js";
 import { checkPR, e1rmSeries, liftVerdict, standardFor, milestonesFor,
   fatigueCheck, stallCount, latestOf } from "./insights.js";
 
-const APP_VERSION = "6.2.0";
+const APP_VERSION = "6.3.0";
 const BIG4 = ["back_squat", "bench", "deadlift", "ohp"];
 const FATIGUE_SET = ["back_squat", "bench", "bb_row", "deadlift", "ohp", "pullup", "push_press", "front_squat"];
 const LIFT_NAMES = { back_squat: "Squat", bench: "Bench", deadlift: "Deadlift", ohp: "Press",
@@ -19,13 +19,14 @@ const THEMES = { rubber: "#141613", iron: "#0F1216", paper: "#EFEDE4" };
 /* one line of coaching on the Today screen — highest-priority signal wins */
 function coachLine(sessions, week) {
   if (!sessions.length) return null;
+  const barPath = (e) => (e.vkind ? e.vkind === "bar" : true);
   if (isDeload(week))
     return { tag: "Deload week", text: "Half the sets, same weights. Evidence says deloads are cheap insurance, not lost progress — the plan schedules them so you never pay interest on fatigue." };
   const fat = fatigueCheck(sessions, FATIGUE_SET);
   if (fat.flagged)
     return { tag: "Fatigue signal", text: `${fat.ids.map((i) => LIFT_NAMES[i] || i).join(" and ")} slipped in the same week. Two lifts down at once usually means fatigue, not weakness — consider pulling the deload forward: half the sets, 10-20% lighter, for one week.` };
   for (const id of BIG4) {
-    const n = stallCount(sessions, id);
+    const n = stallCount(sessions, id, barPath);
     if (n >= 3)
       return { tag: "Watch", text: `${LIFT_NAMES[id]} stalled ${n} sessions, so today's plan drops it 10%. Rebuilding through the rep range is how the next PR gets set up — that's the system working.` };
     if (n === 2)
@@ -33,7 +34,7 @@ function coachLine(sessions, week) {
   }
   let best = null;
   for (const id of BIG4) {
-    const v = liftVerdict(sessions, id);
+    const v = liftVerdict(sessions, id, new Date(), barPath);
     if ((v.code === "fast" || v.code === "up") && v.t && (!best || v.t.kgPerWeek > best.t.kgPerWeek))
       best = { ...v, id };
   }
@@ -221,20 +222,55 @@ function schemeFor(ex, week) {
 }
 
 const round = (v, s) => Math.round(v / s) * s;
-const historyFor = (sessions, id) =>
+
+/* ---------- variants ----------
+   A swap is a different movement, so it gets its own unit, its own
+   increments, its own plate math, and its own progression track.
+   Legacy entries logged before variants existed match any track. */
+function variantKind(name) {
+  if (!name) return null;
+  if (/\bDB\b|Dumbbell|Goblet/i.test(name)) return "db";
+  if (/Smith|Barbell|Trap Bar|Rack Pull|Sumo|Floor Press|Good Morning|Pendlay|Thruster|Incline Barbell/i.test(name)) return "bar";
+  return "other";
+}
+function effKind(ex, variant) {
+  if (!variant || !isLoaded(ex)) return ex.kind;
+  const vk = variantKind(variant);
+  return vk === "db" ? "db" : vk === "bar" ? "bar" : "cable";
+}
+function unitFor(ex, variant, eKind) {
+  if (ex.kind === "bwload") return "added";
+  if (!isLoaded(ex)) return null;
+  if (eKind === "db") return /Goblet/i.test(variant || ex.name) ? "one dumbbell" : "per dumbbell";
+  if (eKind === "bar") return "total incl. bar";
+  return ex.unit || null;
+}
+const isSmith = (variant) => /Smith/i.test(variant || "");
+
+/* variant === undefined → all tracks; null → the base movement.
+   Entries logged before variant tracking carry no stamp: they belong
+   to the base equipment kind, so they flow into same-kind tracks
+   (barbell → Smith) but never into a different one (barbell → DB). */
+const historyFor = (sessions, id, variant, baseEx) =>
   sessions.map((s) => ({ s, e: s.exercises.find((x) => x.id === id) }))
-    .filter((h) => h.e && h.e.sets.some((x) => x.done));
+    .filter((h) => h.e && h.e.sets.some((x) => x.done))
+    .filter((h) => {
+      if (variant === undefined) return true;
+      const ev = h.e.variant;
+      if (ev !== undefined) return (ev || null) === (variant || null);
+      return !baseEx || effKind(baseEx, variant) === baseEx.kind;
+    });
 const minRepsOf = (e) => { const d = e.sets.filter((x) => x.done); return d.length ? Math.min(...d.map((x) => +x.r || 0)) : 0; };
 const loadOf = (e) => { const d = e.sets.filter((x) => x.done); return d.length ? Math.min(...d.map((x) => +x.w || 0)) : 0; };
 
-function suggest(ex, sessions, week) {
+function suggest(ex, sessions, week, variant = null) {
   const { sets, repLow, repHigh, rir } = schemeFor(ex, week);
   if (ex.kind === "finisher") return { sets: 1, kind: "phase", rir: "", reason: ex.scheme };
   if (ex.kind === "interval")
     return { sets, kind: "phase", rir: "85-95% max heart rate",
       reason: `${Math.round(ex.work / 60)} min hard / ${Math.round(ex.rest / 60)} min easy` };
 
-  const h = historyFor(sessions, ex.id);
+  const h = historyFor(sessions, ex.id, variant, ex);
 
   if (ex.kind === "time") {
     if (!h.length) return { t: ex.start, sets, kind: "start", rir, reason: "Starting duration" };
@@ -249,9 +285,31 @@ function suggest(ex, sessions, week) {
   }
 
   const bw = ex.kind === "bwload";
-  if (!h.length)
-    return bw ? { w: 0, r: Math.min(ex.startReps, repHigh), sets, kind: "start", rir, reason: "Bodyweight to start" }
-      : { w: ex.start, r: repLow, sets, kind: "start", rir, reason: "Opening estimate — change it if it's wrong" };
+  const kEff = effKind(ex, variant);
+  const sameKind = kEff === ex.kind;
+  const inc = bw || sameKind ? ex.inc : kEff === "db" ? 2 : 2.5;
+  const step = kEff === "bar" ? 2.5 : inc;
+  const floorW = sameKind ? (ex.min ?? 0) : kEff === "bar" ? BAR : 2;
+
+  /* translate a load between equipment kinds: a barbell total maps to
+     roughly 40% per dumbbell, and back */
+  const translate = (w, fromK) => {
+    if (fromK !== "db" && kEff === "db") return Math.max(2, round(w * 0.4, 2));
+    if (fromK === "db" && kEff !== "db") return Math.max(floorW, round(w * 2.5, 2.5));
+    return Math.max(floorW, w);
+  };
+
+  if (!h.length) {
+    if (bw) return { w: 0, r: Math.min(ex.startReps, repHigh), sets, kind: "start", rir, reason: "Bodyweight to start" };
+    const any = historyFor(sessions, ex.id);
+    if (any.length) {
+      const lastAny = any[any.length - 1].e;
+      return { w: translate(loadOf(lastAny), lastAny.vkind || ex.kind), r: repLow, sets, kind: "start", rir,
+        reason: "New variation — check the weight before you log" };
+    }
+    return { w: translate(ex.start, ex.kind), r: repLow, sets, kind: "start", rir,
+      reason: "Opening estimate — change it if it's wrong" };
+  }
 
   let stalls = 0;
   for (let i = h.length - 1; i > 0; i--) {
@@ -260,15 +318,14 @@ function suggest(ex, sessions, week) {
     stalls++;
   }
   const last = h[h.length - 1].e, lw = loadOf(last), lr = minRepsOf(last);
-  const step = ex.kind === "bar" ? 2.5 : ex.inc;
 
   if (stalls >= 3) {
-    const d = bw ? Math.max(0, lw - ex.inc) : Math.max(ex.min, round(lw * 0.9, step));
+    const d = bw ? Math.max(0, lw - ex.inc) : Math.max(floorW, round(lw * 0.9, step));
     return { w: d, r: repLow, sets, kind: "deload", rir,
       reason: bw && d === 0 ? "Three flat sessions — back to bodyweight" : `Three flat sessions — down to ${d}kg` };
   }
   if (lr >= repHigh)
-    return { w: lw + ex.inc, r: repLow, sets, kind: "load", rir, reason: `You earned +${ex.inc}kg` };
+    return { w: lw + inc, r: repLow, sets, kind: "load", rir, reason: `You earned +${inc}kg` };
   return { w: lw, r: Math.max(repLow, lr + 1), sets, kind: "reps", rir,
     reason: `Get ${Math.max(repLow, lr + 1)} on every set to earn more weight` };
 }
@@ -421,8 +478,10 @@ export default function TrainingLog() {
     ensureAudio();
     const wk = Math.max(1, state.startDate ? weekNumber(state.startDate, date) : 1);
     const exercises = DAYS[dayKey].exercises.map((ex) => {
-      const sg = suggest(ex, sessions, wk);
-      return { id: ex.id, target: { w: sg.w ?? 0, r: sg.r ?? 0, t: sg.t ?? 0, sets: sg.sets },
+      const variant = state.swaps[ex.id] || null;
+      const sg = suggest(ex, sessions, wk, variant);
+      return { id: ex.id, variant, vkind: effKind(ex, variant),
+        target: { w: sg.w ?? 0, r: sg.r ?? 0, t: sg.t ?? 0, sets: sg.sets },
         reason: sg.reason, kind: sg.kind, rir: sg.rir,
         sets: Array.from({ length: sg.sets }, () => ({ w: "", r: "", t: "", done: false })) };
     });
@@ -578,7 +637,9 @@ function Today({ sessions, week, nextDay, onStart, swaps, go, today, coach, show
       {peek && (
         <div className="list">
           {DAYS[nextDay].exercises.map((ex) => {
-            const s = suggest(ex, sessions, week);
+            const variant = swaps[ex.id] || null;
+            const s = suggest(ex, sessions, week, variant);
+            const dbMark = effKind(ex, variant) === "db" ? " /db" : "";
             return (
               <div key={ex.id} className="li">
                 <span>{swaps[ex.id] || ex.name}</span>
@@ -586,7 +647,7 @@ function Today({ sessions, week, nextDay, onStart, swaps, go, today, coach, show
                   : ex.kind === "time" ? fmtT(s.t)
                   : ex.kind === "reps" ? `${s.sets}×${s.r}`
                   : ex.kind === "bwload" ? `${s.sets}×${s.r}${s.w > 0 ? `+${s.w}` : ""}`
-                  : `${s.sets}×${s.r} · ${s.w}kg`}</b>
+                  : `${s.sets}×${s.r} · ${s.w}kg${dbMark}`}</b>
               </div>
             );
           })}
@@ -731,9 +792,10 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap, barWeig
   const restFor = (exDef) =>
     exDef.role === "primary" || exDef.role === "power" ? 150 : exDef.role === "secondary" ? 90 : 60;
 
-  /* what last session's set k looked like, for the PREVIOUS column */
-  const prevSetsFor = (exDef) => {
-    const h = historyFor(sessions, exDef.id);
+  /* what last session's set k looked like, for the PREVIOUS column —
+     from the same variant's track only */
+  const prevSetsFor = (exDef, variant) => {
+    const h = historyFor(sessions, exDef.id, variant, exDef);
     return h.length ? h[h.length - 1].e.sets.filter((s) => s.done) : null;
   };
 
@@ -756,7 +818,9 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap, barWeig
     else {
       write(j, k, { r: d.reps, w: d.load, done: true });
       if (isLoaded(exDef) || exDef.kind === "bwload") {
-        const hit = checkPR(sessions, exDef.id, d.load, d.reps, exDef.kind === "bwload");
+        const entry = active.exercises[j];
+        const hit = checkPR(sessions, exDef.id, d.load, d.reps, exDef.kind === "bwload",
+          entry.variant ?? null, (entry.vkind || exDef.kind) === exDef.kind);
         if (hit) setPr(hit);
       }
     }
@@ -784,6 +848,21 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap, barWeig
     if (exDef.kind === "time") write(j, k, { t: d.reps });
     else write(j, k, { r: d.reps, w: d.load });
     setOpen(null);
+  }
+
+  /* swapping mid-session moves the exercise onto the new variant's
+     track: fresh suggestion, fresh draft, sets already logged stay */
+  function doSwap(j, name) {
+    const exDef = day.exercises[j];
+    onSwap(exDef.id, name);
+    const variant = name || null;
+    const sg = suggest(exDef, sessions, active.week, variant);
+    setActive((a) => ({ ...a, exercises: a.exercises.map((e, jj) => jj !== j ? e : {
+      ...e, variant, vkind: effKind(exDef, variant),
+      target: { w: sg.w ?? 0, r: sg.r ?? 0, t: sg.t ?? 0, sets: e.target.sets },
+      reason: sg.reason, rir: sg.rir }) }));
+    setDrafts((dd) => { const nd = { ...dd }; delete nd[j]; return nd; });
+    setSwapIdx(null);
   }
 
   const fillPrev = (j, p) => {
@@ -859,17 +938,20 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap, barWeig
           {day.exercises.map((exDef, j) => {
             const entry = active.exercises[j];
             const d = draftFor(j);
-            const prevSets = prevSetsFor(exDef);
+            const variant = entry.variant ?? (swaps[exDef.id] || null);
+            const eKind = entry.vkind || effKind(exDef, variant);
+            const prevSets = prevSetsFor(exDef, variant);
             const nextIdx = entry.sets.findIndex((s) => !s.done);
             const allDoneJ = nextIdx === -1;
             const it = active.itimer && active.itimer.exIdx === j ? active.itimer : null;
             const itLeft = it ? Math.max(0, Math.ceil((it.endsAt - now) / 1000)) : 0;
             const rounds = exDef.rounds ?? entry.sets.length;
-            const pl = exDef.kind === "bar" ? plates(d.load, barWeight) : null;
-            const wStep = exDef.kind === "bar" || exDef.kind === "bwload" ? 2.5 : exDef.inc || 2.5;
+            const pl = eKind === "bar" ? plates(d.load, isSmith(variant) ? barWeight : BAR) : null;
+            const wStep = exDef.kind === "bwload" ? 2.5 : eKind === "db" ? 2 : eKind === "bar" ? 2.5 : exDef.inc || 2.5;
             const rStep = exDef.kind === "time" ? 30 : exDef.repStep || 1;
             const unitLabel = exDef.kind === "time" ? "" : exDef.unitLabel || "reps";
-            const h = historyFor(sessions, exDef.id);
+            const wUnit = unitFor(exDef, variant, eKind);
+            const h = historyFor(sessions, exDef.id, variant, exDef);
             const lastTime = h.length ? summarize(exDef, h[h.length - 1].e) : null;
             const showRows = exDef.kind !== "finisher";
             const editable = !["finisher", "interval"].includes(exDef.kind);
@@ -898,10 +980,10 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap, barWeig
                     {swapIdx === j && (
                       <div className="swaps">
                         <button className={!swaps[exDef.id] ? "on" : ""}
-                          onClick={() => { onSwap(exDef.id, null); setSwapIdx(null); }}>{exDef.name}</button>
+                          onClick={() => doSwap(j, null)}>{exDef.name}</button>
                         {exDef.alts.map((a) => (
                           <button key={a} className={swaps[exDef.id] === a ? "on" : ""}
-                            onClick={() => { onSwap(exDef.id, a); setSwapIdx(null); }}>{a}</button>))}
+                            onClick={() => doSwap(j, a)}>{a}</button>))}
                       </div>
                     )}
                   </>
@@ -946,7 +1028,8 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap, barWeig
                 {/* set table */}
                 {showRows && (
                   <div className="setrows">
-                    <div className="shdr"><span>set</span><span>previous</span><span>{exDef.kind === "time" ? "time" : "today"}</span><span /></div>
+                    <div className="shdr"><span>set</span><span>previous</span>
+                      <span>{exDef.kind === "time" ? "time" : eKind === "db" ? "today · per db" : "today"}</span><span /></div>
                     {entry.sets.map((s, k) => {
                       const p = prevSets && prevSets[k];
                       const isOpen = open && open.j === j && open.k === k;
@@ -980,10 +1063,10 @@ function Session({ active, setActive, sessions, onFinish, swaps, onSwap, barWeig
                               </div>
                               {(isLoaded(exDef) || exDef.kind === "bwload") && (
                                 <div className="wrow">
-                                  <button onClick={() => setDraft(j, { load: Math.max(exDef.kind === "bwload" ? 0 : exDef.min || 0, d.load - wStep) })}
+                                  <button onClick={() => setDraft(j, { load: Math.max(exDef.kind === "bwload" ? 0 : eKind === "bar" ? BAR : 0, d.load - wStep) })}
                                     aria-label="Less weight">−</button>
                                   <span>{d.load === 0 && exDef.kind === "bwload" ? "Bodyweight" : `${d.load} kg`}
-                                    {exDef.unit && d.load > 0 ? <em>{exDef.unit}</em> : null}</span>
+                                    {wUnit && (d.load > 0 || eKind === "bar") ? <em>{wUnit}</em> : null}</span>
                                   <button onClick={() => setDraft(j, { load: d.load + wStep })} aria-label="More weight">+</button>
                                 </div>
                               )}
@@ -1167,10 +1250,11 @@ function Progress({ state, week, onDelete, onWaist, onWeight, onExport, onImport
 
       {(() => {
         const bw = latestOf(weight);
-        const cards = BIG4.map((id) => ({ id, series: e1rmSeries(sessions, id) }))
+        const barPath = (e) => (e.vkind ? e.vkind === "bar" : true);
+        const cards = BIG4.map((id) => ({ id, series: e1rmSeries(sessions, id, barPath) }))
           .filter((c) => c.series.length > 0);
         if (!cards.length) return null;
-        const ms = milestonesFor(sessions, bw);
+        const ms = milestonesFor(sessions, bw, barPath);
         return (
           <>
             <h3 className="h3">Strength</h3>
@@ -1179,12 +1263,12 @@ function Progress({ state, week, onDelete, onWaist, onWeight, onExport, onImport
             <div className="lifts">
               {cards.map(({ id, series }) => {
                 const cur = series[series.length - 1];
-                const v = liftVerdict(sessions, id);
+                const v = liftVerdict(sessions, id, new Date(), barPath);
                 const std = standardFor(id, cur.v, bw);
                 return (
                   <div key={id} className="liftcard">
                     <div className="lifttop">
-                      <b>{LIFT_NAMES[id]}</b>
+                      <b>{LIFT_NAMES[id]}{state.swaps[id] ? <em className="liftvar"> · {state.swaps[id]}</em> : null}</b>
                       <span className="lifte1">{Math.round(cur.v)}kg <em>est. 1RM</em></span>
                     </div>
                     <Spark series={series} />
@@ -1303,8 +1387,9 @@ function Progress({ state, week, onDelete, onWaist, onWeight, onExport, onImport
 
       <h3 className="h3">Equipment</h3>
       <div className="waist">
-        <p>Bar weight for the plate math — a Smith machine bar usually weighs <b>7-16kg</b> after
-          counterbalancing (check its label, or weigh it once with a luggage scale).
+        <p>Smith bar weight — used by the plate math on <b>Smith lifts only</b> (regular barbells
+          count the standard 20kg). Smith bars usually weigh <b>7-16kg</b> after counterbalancing;
+          check the label or weigh it once. Always log the <b>total</b> weight: bar + all plates.
           Currently <b>{state.barWeight || 20}kg</b>.</p>
         <div className="waistin">
           <input type="text" inputMode="decimal" value={barv} placeholder="bar kg"
@@ -1613,6 +1698,7 @@ function Style() {
 .liftcard{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
 .lifttop{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
 .lifttop b{font-size:14.5px;font-weight:700;letter-spacing:-.01em}
+.liftvar{font-style:normal;font-weight:500;font-size:11px;color:var(--muted)}
 .lifte1{font-family:var(--mono);font-size:15px}
 .lifte1 em{font-style:normal;font-size:9.5px;color:var(--muted);letter-spacing:.08em;text-transform:uppercase;margin-left:4px}
 .spark{display:block;width:100%;height:40px;margin:10px 0 2px;color:var(--chalk);opacity:.9}
